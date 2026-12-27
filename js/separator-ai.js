@@ -1,16 +1,8 @@
 /**
- * HT-Demucs 6-Stem In-Browser AI Separator (onnxruntime-web: WebGPU + WASM)
+ * HT-Demucs 6-Stem In-Browser AI Separator & Shared ONNX Runtime / Cache Manager
  *
- * Uses the MIT-licensed HT-Demucs 6-stem ONNX model (drums, bass, other, vocals, guitar, piano)
- * and combines (other + piano) into the 5 target stems:
- *   vocals / guitar / bass / drums / other
- *
- * Pre-analysis optimizations applied during inference:
- *  - DC offset removal, sub-sonic cleanup, ITU-R BS.1770 LUFS pre-gain calibration
- *  - Active-region chunk bounding (skips pure silence)
- *  - Adaptive COLA cosine-tapered overlap-add (25% / 37.5% / 50%)
- *  - Equivariant Time-Shift TTA ensemble (1–3 shifted passes averaged for higher SDR)
- *  - Exact inverse gain restoration + zero-phase bleed cleanup + residual conservation
+ * Exports shared ONNX Runtime Web loader, WebGPU detector, and Cache Storage model fetcher
+ * used by both BS-RoFormer-SW 6s and HT-Demucs 6s engines.
  */
 
 import {
@@ -23,9 +15,9 @@ import { applyPreConditioning } from './audio-analyzer.js';
 const ORT_CDN_BASE = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.24.3/dist/';
 const ORT_MODULE_URL = `${ORT_CDN_BASE}ort.webgpu.min.mjs`;
 
-const MODEL_CACHE_NAME = 'stem-atelier-htdemucs6s-v1';
+export const MODEL_CACHE_NAME = 'stem-atelier-onnx-models-v2';
 
-const MODELS = {
+const DEMUCS_MODELS = {
   webgpu: [
     {
       url: 'https://huggingface.co/kramp/htdemucs-6s-webgpu-onnx/resolve/main/htdemucs_6s.onnx',
@@ -53,9 +45,8 @@ const N_STEMS_MODEL = 6; // [drums, bass, other, vocals, guitar, piano]
 const SHIFT_OFFSETS_SAMPLES = [0, 18963, 40131]; // 0s, ~0.43s, ~0.91s
 
 let cachedOrt = null;
-let activeSession = null;
-let activeBackend = null;
-let activeModelUrl = null;
+let demucsSession = null;
+let demucsBackend = null;
 
 function yieldToUI() {
   return new Promise((resolve) => setTimeout(resolve, 0));
@@ -75,42 +66,53 @@ export async function detectWebGPU() {
 }
 
 /**
- * Check if a model is already cached in browser Cache Storage.
+ * Check cached ONNX models in browser Cache Storage.
  */
-export async function isModelCached() {
-  if (typeof caches === 'undefined') return false;
+export async function getCachedModelsInfo() {
+  if (typeof caches === 'undefined') return { count: 0, hasRoformer: false, hasDemucs: false };
   try {
     const cache = await caches.open(MODEL_CACHE_NAME);
     const keys = await cache.keys();
-    return keys.length > 0;
+    const urls = keys.map((r) => r.url);
+    return {
+      count: urls.length,
+      hasRoformer: urls.some((u) => u.includes('bs_roformer')),
+      hasDemucs: urls.some((u) => u.includes('htdemucs')),
+    };
   } catch {
-    return false;
+    return { count: 0, hasRoformer: false, hasDemucs: false };
   }
 }
 
+export async function isModelCached() {
+  const info = await getCachedModelsInfo();
+  return info.count > 0;
+}
+
 /**
- * Clear cached ONNX models from browser Cache Storage.
+ * Clear cached ONNX models from browser Cache Storage and release Demucs session.
  */
 export async function clearModelCache() {
-  if (activeSession) {
+  if (demucsSession) {
     try {
-      await activeSession.release();
+      await demucsSession.release();
     } catch {
       // ignore
     }
-    activeSession = null;
-    activeBackend = null;
-    activeModelUrl = null;
+    demucsSession = null;
+    demucsBackend = null;
   }
   if (typeof caches !== 'undefined') {
     await caches.delete(MODEL_CACHE_NAME);
+    // Also clean legacy v1 cache if present
+    await caches.delete('stem-atelier-htdemucs6s-v1').catch(() => {});
   }
 }
 
 /**
- * Load onnxruntime-web dynamically from CDN.
+ * Load onnxruntime-web dynamically from CDN (shared across AI engines).
  */
-async function loadOrt() {
+export async function loadOrt() {
   if (cachedOrt) return cachedOrt;
   const ort = await import(ORT_MODULE_URL);
   ort.env.wasm.wasmPaths = ORT_CDN_BASE;
@@ -119,6 +121,7 @@ async function loadOrt() {
     typeof self !== 'undefined' && self.crossOriginIsolated
       ? Math.min(4, navigator.hardwareConcurrency || 4)
       : 1;
+  ort.env.logLevel = 'warning';
   cachedOrt = ort;
   return ort;
 }
@@ -126,7 +129,7 @@ async function loadOrt() {
 /**
  * Fetch ONNX model bytes with Cache API persistence and streaming progress.
  */
-async function fetchModelBytes(modelInfo, onProgress, signal) {
+export async function fetchModelBytes(modelInfo, onProgress, signal) {
   const { url, label, approxMb } = modelInfo;
 
   // 1. Check Cache Storage first
@@ -144,7 +147,7 @@ async function fetchModelBytes(modelInfo, onProgress, signal) {
         return new Uint8Array(buf);
       }
     } catch {
-      // Cache unavailable (e.g., private browsing quota) — fall through to network
+      // Cache unavailable — fall through to network
     }
   }
 
@@ -185,7 +188,6 @@ async function fetchModelBytes(modelInfo, onProgress, signal) {
     });
   }
 
-  // Merge chunks into a single Uint8Array
   const full = new Uint8Array(received);
   let offset = 0;
   for (const chunk of chunks) {
@@ -193,7 +195,6 @@ async function fetchModelBytes(modelInfo, onProgress, signal) {
     offset += chunk.byteLength;
   }
 
-  // Persist to Cache API in background (non-blocking error)
   if (typeof caches !== 'undefined') {
     try {
       const cache = await caches.open(MODEL_CACHE_NAME);
@@ -205,7 +206,7 @@ async function fetchModelBytes(modelInfo, onProgress, signal) {
       });
       await cache.put(url, cacheResp);
     } catch {
-      // Storage quota exceeded — fine, continue in memory
+      // Storage quota exceeded — continue in memory
     }
   }
 
@@ -213,73 +214,66 @@ async function fetchModelBytes(modelInfo, onProgress, signal) {
 }
 
 /**
- * Initialize or reuse the ONNX InferenceSession (WebGPU primary, WASM fallback).
+ * Initialize or reuse the HT-Demucs 6s ONNX InferenceSession (WebGPU primary, WASM fallback).
  */
-async function ensureSession(preferWebGPU, onProgress, signal) {
+async function ensureDemucsSession(preferWebGPU, onProgress, signal) {
   const ort = await loadOrt();
   const hasWebGPU = preferWebGPU && (await detectWebGPU());
 
-  if (activeSession) {
-    return { ort, session: activeSession, backend: activeBackend };
+  if (demucsSession) {
+    return { ort, session: demucsSession, backend: demucsBackend };
   }
 
-  // Try WebGPU first if available
   if (hasWebGPU) {
-    for (const modelInfo of MODELS.webgpu) {
+    for (const modelInfo of DEMUCS_MODELS.webgpu) {
       try {
         const bytes = await fetchModelBytes(modelInfo, onProgress, signal);
         onProgress?.({
           phase: 'init',
           percent: 100,
-          message: 'WebGPU 推論セッションを構築中...',
+          message: 'HT-Demucs 6s WebGPU セッションを構築中...',
         });
         await yieldToUI();
         const sess = await ort.InferenceSession.create(bytes, {
           executionProviders: ['webgpu'],
         });
-        activeSession = sess;
-        activeBackend = 'webgpu';
-        activeModelUrl = modelInfo.url;
+        demucsSession = sess;
+        demucsBackend = 'webgpu';
         return { ort, session: sess, backend: 'webgpu' };
       } catch (err) {
         if (signal?.aborted) throw err;
-        console.warn('WebGPU session init failed, falling back to WASM:', err);
+        console.warn('Demucs WebGPU init failed, falling back to WASM:', err);
       }
     }
   }
 
-  // Fallback to WASM (compact 136MB fp16-weights model)
   let lastErr = null;
-  for (const modelInfo of MODELS.wasm) {
+  for (const modelInfo of DEMUCS_MODELS.wasm) {
     try {
       const bytes = await fetchModelBytes(modelInfo, onProgress, signal);
       onProgress?.({
         phase: 'init',
         percent: 100,
-        message: 'WASM SIMD 推論セッションを構築中...',
+        message: 'HT-Demucs 6s WASM SIMD セッションを構築中...',
       });
       await yieldToUI();
       const sess = await ort.InferenceSession.create(bytes, {
         executionProviders: ['wasm'],
         graphOptimizationLevel: 'all',
       });
-      activeSession = sess;
-      activeBackend = 'wasm';
-      activeModelUrl = modelInfo.url;
+      demucsSession = sess;
+      demucsBackend = 'wasm';
       return { ort, session: sess, backend: 'wasm' };
     } catch (err) {
       if (signal?.aborted) throw err;
       lastErr = err;
-      console.warn('WASM model candidate failed:', modelInfo.url, err);
+      console.warn('Demucs WASM candidate failed:', modelInfo.url, err);
     }
   }
 
   throw lastErr || new Error('HT-Demucs 6s ONNX モデルの初期化に失敗しました。');
 }
 
-/**
- * Run a single chunked overlap-add pass over [left, right] for a specific time shift.
- */
 async function runSinglePass({
   ort,
   session,
@@ -304,16 +298,13 @@ async function runSinglePass({
   const stride = N_SAMPLES - overlap;
   const window = createCosineTaperWindow(N_SAMPLES, overlap);
 
-  // Shifted active region length
   const paddedLen = activeLen + shiftSamples;
   const nChunks = Math.max(1, Math.ceil((paddedLen - overlap) / stride));
 
-  // Accumulate 6 model stems: [drums, bass, other, vocals, guitar, piano]
   const outL = Array.from({ length: N_STEMS_MODEL }, () => new Float32Array(activeLen));
   const outR = Array.from({ length: N_STEMS_MODEL }, () => new Float32Array(activeLen));
   const weight = new Float32Array(activeLen);
 
-  // Reusable flat Float32Array for input tensor [1, 2, N_SAMPLES]
   const inputData = new Float32Array(2 * N_SAMPLES);
   const inputName = session.inputNames?.[0] || 'mix';
   const outputName = session.outputNames?.[0] || 'stems';
@@ -326,7 +317,6 @@ async function runSinglePass({
     const chunkPaddedStart = c * stride;
     inputData.fill(0);
 
-    // Fill chunk with shifted audio (pad with 0 outside [0, activeLen))
     for (let i = 0; i < N_SAMPLES; i++) {
       const srcIdx = chunkPaddedStart + i - shiftSamples;
       if (srcIdx >= 0 && srcIdx < activeLen) {
@@ -339,9 +329,8 @@ async function runSinglePass({
     const inputTensor = new ort.Tensor('float32', inputData, [1, 2, N_SAMPLES]);
     const results = await session.run({ [inputName]: inputTensor });
     const outTensor = results[outputName];
-    const stemsData = outTensor.data; // Float32Array of shape [1, 6, 2, N_SAMPLES]
+    const stemsData = outTensor.data;
 
-    // Overlap-add unshifted output back into [0, activeLen)
     for (let i = 0; i < N_SAMPLES; i++) {
       const dstIdx = chunkPaddedStart + i - shiftSamples;
       if (dstIdx >= 0 && dstIdx < activeLen) {
@@ -355,7 +344,6 @@ async function runSinglePass({
       }
     }
 
-    // Release GPU/WASM memory promptly
     inputTensor.dispose?.();
     outTensor.dispose?.();
 
@@ -363,7 +351,6 @@ async function runSinglePass({
     await yieldToUI();
   }
 
-  // Normalize overlap weights & copy back into full-track length
   const fullL = Array.from({ length: N_STEMS_MODEL }, () => new Float32Array(totalLen));
   const fullR = Array.from({ length: N_STEMS_MODEL }, () => new Float32Array(totalLen));
 
@@ -380,23 +367,23 @@ async function runSinglePass({
 }
 
 /**
- * Separate stereo 44.1 kHz audio into 5 stems using HT-Demucs 6s ONNX AI
- * guided by the pre-analysis optimization plan.
- *
- * @returns {Promise<{ stems: Record<string, [Float32Array, Float32Array]>, backend: string, elapsedSec: number }>}
+ * Separate stereo 44.1 kHz audio into 5 stems using HT-Demucs 6s ONNX AI.
  */
 export async function separateWithDemucsAI(audioData, analysis, options = {}) {
-  const { preferWebGPU = true, onProgress, signal } = options;
+  const {
+    preferWebGPU = true,
+    onProgress,
+    signal,
+    skipPostRefinement = false,
+  } = options;
   const t0 = performance.now();
 
-  // 1. Initialize ONNX session (WebGPU or WASM)
-  const { ort, session, backend } = await ensureSession(preferWebGPU, onProgress, signal);
+  const { ort, session, backend } = await ensureDemucsSession(preferWebGPU, onProgress, signal);
 
-  // 2. Apply pre-analysis pre-conditioning (DC removal, sub-sonic HPF, LUFS gain calibration)
   onProgress?.({
     phase: 'pre',
     percent: 2,
-    message: `事前解析に基づく信号最適化を適用中 (${backend.toUpperCase()})...`,
+    message: `事前解析に基づく信号最適化を適用中 (HT-Demucs 6s / ${backend.toUpperCase()})...`,
   });
   await yieldToUI();
 
@@ -405,11 +392,9 @@ export async function separateWithDemucsAI(audioData, analysis, options = {}) {
   const totalPasses = Math.max(1, Math.min(3, plan.shiftPasses || 1));
   const totalLen = audioData.left.length;
 
-  // Accumulator across Shift-TTA passes
   const accL = Array.from({ length: N_STEMS_MODEL }, () => new Float32Array(totalLen));
   const accR = Array.from({ length: N_STEMS_MODEL }, () => new Float32Array(totalLen));
 
-  // 3. Run Equivariant Time-Shift TTA passes
   for (let p = 0; p < totalPasses; p++) {
     const shiftSamples = SHIFT_OFFSETS_SAMPLES[p] || 0;
     const passRes = await runSinglePass({
@@ -425,11 +410,11 @@ export async function separateWithDemucsAI(audioData, analysis, options = {}) {
       totalPasses,
       signal,
       onChunkDone: (chunk, nChunks, pIdx, pTot) => {
-        const overall = ((pIdx + chunk / nChunks) / pTot) * 90 + 4;
-        const passLabel = pTot > 1 ? ` [Shift-TTA パス ${pIdx + 1}/${pTot}]` : '';
+        const overall = ((pIdx + chunk / nChunks) / pTot) * 88 + 4;
+        const passLabel = pTot > 1 ? ` [Shift-TTA ${pIdx + 1}/${pTot}]` : '';
         onProgress?.({
           phase: 'infer',
-          percent: Math.min(94, Math.round(overall)),
+          percent: Math.min(92, Math.round(overall)),
           message: `HT-Demucs 6s AI 推論中 (${backend.toUpperCase()})${passLabel} — チャンク ${chunk}/${nChunks}`,
         });
       },
@@ -447,18 +432,7 @@ export async function separateWithDemucsAI(audioData, analysis, options = {}) {
     }
   }
 
-  // 4. Average TTA passes & invert exact pre-gain calibration
-  onProgress?.({
-    phase: 'post',
-    percent: 96,
-    message: 'ゲイン完全復元・ゼロ位相ブリード補正・残差エネルギー保存を適用中...',
-  });
-  await yieldToUI();
-
   const scale = conditioned.inverseGain / totalPasses;
-
-  // Map 6 Demucs stems [0:drums, 1:bass, 2:other, 3:vocals, 4:guitar, 5:piano] -> 5 stems
-  // Combine other(2) + piano(5) into 'other'
   const makeScaled = (idx) => {
     const outL = new Float32Array(totalLen);
     const outR = new Float32Array(totalLen);
@@ -471,6 +445,7 @@ export async function separateWithDemucsAI(audioData, analysis, options = {}) {
     return [outL, outR];
   };
 
+  // HT-Demucs 6s order: [0:drums, 1:bass, 2:other, 3:vocals, 4:guitar, 5:piano]
   const otherL = new Float32Array(totalLen);
   const otherR = new Float32Array(totalLen);
   for (let i = 0; i < totalLen; i++) {
@@ -486,14 +461,21 @@ export async function separateWithDemucsAI(audioData, analysis, options = {}) {
     other: [otherL, otherR],
   };
 
-  // 5. Post-refinement (zero-phase sub-bass cleanup + residual energy conservation)
-  applyPostRefinement(stems, [audioData.left, audioData.right], plan);
+  if (!skipPostRefinement) {
+    onProgress?.({
+      phase: 'post',
+      percent: 95,
+      message: 'ゼロ位相帯域整理 & STFTクロスブリード抑制を適用中...',
+    });
+    await yieldToUI();
+    await applyPostRefinement(stems, [audioData.left, audioData.right], plan, onProgress);
 
-  onProgress?.({
-    phase: 'done',
-    percent: 100,
-    message: '5パートAI分離が完了しました',
-  });
+    onProgress?.({
+      phase: 'done',
+      percent: 100,
+      message: 'HT-Demucs 6s AI による5パート分離が完了しました',
+    });
+  }
 
   return {
     stems,

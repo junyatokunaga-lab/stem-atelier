@@ -477,12 +477,20 @@ export function buildOptimizationPlan(metrics) {
     shiftPasses = 1;
   }
 
-  // Adaptive zero-phase sub-bass bleed cleanup
-  const vocalHighpassHz = bands.sub + bands.bass > 32 ? 85 : 70;
-  const guitarHighpassHz = bands.sub + bands.bass > 35 ? 72 : 58;
+  // Adaptive zero-phase out-of-band bleed cleanup cutoffs
+  const vocalHighpassHz = bands.sub + bands.bass > 32 ? 88 : 74;
+  const guitarHighpassHz = bands.sub + bands.bass > 35 ? 74 : 62;
+  const bassLowpassHz = bands.air > 12 ? 7200 : 5800;
+  const enableBassLowpass = true;
 
-  // Residual conservation strength (preserves original air/harmonics when all stems summed)
-  const residualBlend = precisionPreset === 'extreme' ? 0.72 : precisionPreset === 'high' ? 0.65 : 0.55;
+  // Frequency-domain STFT soft-knee cross-bleed suppression strength (0..1)
+  // Higher on dense mid-range mixes or extreme preset to eliminate ghost bleed without adding artifacts
+  const spectralBleedSuppression =
+    precisionPreset === 'extreme'
+      ? 0.72
+      : precisionPreset === 'high'
+        ? isDenseMidMix ? 0.62 : 0.52
+        : 0.35;
 
   // Human-readable Japanese diagnostic steps explaining WHY each optimization was chosen
   const steps = [];
@@ -510,8 +518,8 @@ export function buildOptimizationPlan(metrics) {
     title: gainDb === 0 ? '最適ラウドネス確認済' : `プリゲイン校正 (${gainDb > 0 ? '+' : ''}${gainDb.toFixed(1)} dB → 復元)`,
     detail:
       gainDb === 0
-        ? `現在 ${integratedLUFS.toFixed(1)} LUFS でAIモデルの学習最適レンジ内`
-        : `${integratedLUFS.toFixed(1)} LUFS をモデル最適帯 (-14 LUFS / 上限 -1.2 dBTP) に正規化し、分離後に完全復元`,
+        ? `現在 ${integratedLUFS.toFixed(1)} LUFS でTransformerモデルの学習最適レンジ内`
+        : `${integratedLUFS.toFixed(1)} LUFS を最適帯 (-14 LUFS / 上限 -1.2 dBTP) に正規化し、分離後に完全復元`,
     active: gainDb !== 0,
   });
 
@@ -545,9 +553,9 @@ export function buildOptimizationPlan(metrics) {
   });
 
   steps.push({
-    tag: '残差・被り補正',
-    title: `ゼロ位相ブリード抑制 & 残差エネルギー保存 (${Math.round(residualBlend * 100)}%)`,
-    detail: `ボーカル(${vocalHighpassHz}Hz) / ギター(${guitarHighpassHz}Hz) の低域被りを位相歪みゼロで除去し、原音の質感損失を防止`,
+    tag: 'STFT被り抑制',
+    title: `周波数領域クロスブリード抑制 (${Math.round(spectralBleedSuppression * 100)}%) & ゼロ位相帯域整理`,
+    detail: `ボーカル(${vocalHighpassHz}Hz↑) / ギター(${guitarHighpassHz}Hz↑) / ベース(${(bassLowpassHz / 1000).toFixed(1)}kHz↓) の帯域外漏れを位相歪みゼロで除去し、無音区間のゴースト被りをSTFTビン単位で減衰`,
     active: true,
   });
 
@@ -562,8 +570,9 @@ export function buildOptimizationPlan(metrics) {
     enableBleedCleanup: true,
     vocalHighpassHz,
     guitarHighpassHz,
-    enableResidualConservation: true,
-    residualBlend,
+    bassLowpassHz,
+    enableBassLowpass,
+    spectralBleedSuppression,
     steps,
   };
 }

@@ -155,8 +155,10 @@
           <div class="control-group">
             <label for="engine-select" class="control-label">分離エンジン</label>
             <select id="engine-select" class="select-input">
-              <option value="ai" selected>HT-Demucs 6s AI（極限精度・WebGPU/WASM）</option>
-              <option value="dsp">高速ローカルDSP（HPSS + 適応ウィーナー・即時）</option>
+              <option value="bs-roformer" selected>BS-RoFormer-SW 6s AI（最高精度・新世代Transformer・推奨）</option>
+              <option value="ensemble">デュアルAIアンサンブル（BS-RoFormer-SW × HT-Demucs 6s・極限精度）</option>
+              <option value="htdemucs">HT-Demucs 6s AI（標準AI・軽量）</option>
+              <option value="dsp">高速ローカルDSP（オフライン簡易プレビュー用）</option>
             </select>
           </div>
 
@@ -164,8 +166,8 @@
             <label for="precision-select" class="control-label">事前解析・推論精度</label>
             <select id="precision-select" class="select-input">
               <option value="balanced">標準（高速）</option>
-              <option value="high" selected>高精度（推奨・適応オーバーラップ）</option>
-              <option value="extreme">極限（Shift-TTA 3パス + 50%重複）</option>
+              <option value="high" selected>高精度（推奨・適応オーバーラップ + STFT被り抑制）</option>
+              <option value="extreme">極限（Shift-TTA 3パス + 50%重複 + 強力被り抑制）</option>
             </select>
           </div>
 
@@ -180,7 +182,7 @@
         </div>
 
         <p id="engine-note" class="engine-note">
-          HT-Demucs 6s AIは初回のみモデルデータ（WebGPU約285MB / WASM約136MB）をブラウザにキャッシュ保存し、2回目以降はオフラインでも高速起動します。すぐに動作確認したい場合は「高速ローカルDSP」も選択できます。
+          BS-RoFormer-SW 6s（Band-Split RoPE Transformer）はボーカル・ギター・ベース・ドラム・その他を高解像度に分離する最新鋭モデルです（初回のみ約336MBをブラウザキャッシュ保存・2回目以降は即起動）。さらに極限精度を求める場合は「デュアルAIアンサンブル」を選択してください。
         </p>
 
         <!-- Progress Bay -->
@@ -286,7 +288,7 @@
     <footer class="studio-footer">
       <p>
         <strong>Stem Atelier</strong> — Pre-Analysis Guided 5-Stem Source Separation.
-        AI Model: <a href="https://github.com/facebookresearch/demucs" target="_blank" rel="noopener">HT-Demucs 6s</a> (MIT License) via ONNX Runtime Web.
+        AI Engines: <a href="https://github.com/lucidrains/BS-RoFormer" target="_blank" rel="noopener">BS-RoFormer-SW 6s</a> &amp; <a href="https://github.com/facebookresearch/demucs" target="_blank" rel="noopener">HT-Demucs 6s</a> (MIT License) via ONNX Runtime Web.
         キーボード操作: <kbd>Space</kbd> 再生/停止・<kbd>1</kbd>–<kbd>5</kbd> パート切替・<kbd>M</kbd> 原音比較
       </p>
     </footer>

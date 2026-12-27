@@ -19,6 +19,7 @@ import {
   fft,
   createHannWindow,
   quickMedian,
+  applyPostRefinement,
 } from './dsp-utils.js';
 import { applyPreConditioning } from './audio-analyzer.js';
 
@@ -208,13 +209,16 @@ export async function separateWithLocalDSP(audioData, analysis, options = {}) {
       const rRe = stftRRe[base + k];
       const rIm = stftRIm[base + k];
 
+      // Sharper harmonic/percussive margin separation (power-2 Wiener)
       const h2 = hMag[base + k] * hMag[base + k];
       const p2 = pMag[base + k] * pMag[base + k];
-      const hpSum = h2 + p2 + 1e-12;
-      const harmRatio = h2 / hpSum;
-      const percRatio = p2 / hpSum;
+      const h4 = h2 * h2;
+      const p4 = p2 * p2;
+      const hpSum = h4 + p4 + 1e-18;
+      const harmRatio = h4 / hpSum;
+      const percRatio = p4 / hpSum;
 
-      // Stereo center coherence vs side width
+      // Stereo center coherence vs side width (with inter-channel cosine similarity)
       const mRe = 0.5 * (lRe + rRe);
       const mIm = 0.5 * (lIm + rIm);
       const sideRe = 0.5 * (lRe - rRe);
@@ -223,48 +227,50 @@ export async function separateWithLocalDSP(audioData, analysis, options = {}) {
       const sidePow = sideRe * sideRe + sideIm * sideIm;
       const msTotal = midPow + sidePow + 1e-12;
 
-      const centerCoherence = Math.pow(midPow / msTotal, 1.35);
-      const sidePresence = Math.pow(sidePow / msTotal, 0.85);
+      const centerCoherence = Math.pow(midPow / msTotal, 2.2);
+      const sidePresence = Math.pow(sidePow / msTotal, 1.35);
 
-      // Raw soft affinity scores for each of the 5 stems
-      // 0: Vocals (Harmonic + strongly center-panned + vocal presence band)
-      const wVocals =
+      // Sharp power-Wiener affinity scores for cleaner local DSP isolation
+      // 0: Vocals (Harmonic + tightly center-panned + vocal formant presence)
+      const rawVocals =
         harmRatio *
         vocalBand[k] *
-        (stereoFactor > 0.5 ? Math.pow(centerCoherence, 1.8) * 1.45 : 0.72) +
-        1e-6;
+        (stereoFactor > 0.5 ? Math.pow(centerCoherence, 2.1) * 1.9 : 0.72);
 
-      // 1: Guitar (Harmonic + mid-high harmonics + off-center stereo/side emphasis + pluck character)
-      const pluckBoost = 0.65 + 0.55 * (1 - Math.abs(harmRatio - 0.65));
-      const wGuitar =
+      // 1: Guitar (Harmonic + off-center stereo azimuth + plucked mid-high harmonics)
+      const pluckBoost = 0.6 + 0.65 * (1 - Math.abs(harmRatio - 0.62));
+      const rawGuitar =
         guitarBand[k] *
         pluckBoost *
-        (stereoFactor > 0.5 ? (0.28 + 1.55 * sidePresence) : 0.52) *
-        (0.45 + 0.55 * harmRatio) +
-        1e-6;
+        (stereoFactor > 0.5 ? (0.14 + 2.25 * sidePresence) : 0.52) *
+        (0.35 + 0.65 * harmRatio);
 
       // 2: Bass (Harmonic + low-end band + center focus)
-      const wBass =
+      const rawBass =
         bassBand[k] *
-        (0.25 + 0.95 * harmRatio) *
+        (0.18 + 1.15 * harmRatio) *
         (0.55 + 0.45 * centerCoherence) *
-        1.4 +
-        1e-6;
+        1.75;
 
       // 3: Drums (Percussive transients across full spectrum + kick/snare/cymbal emphasis)
-      const wDrums =
-        (percRatio * (1.15 + 0.75 * kickBand[k] + 0.6 * cymbalBand[k]) +
-          Math.pow(percRatio, 1.5) * 0.65) +
-        1e-6;
+      const rawDrums =
+        percRatio * (1.4 + 0.9 * kickBand[k] + 0.85 * cymbalBand[k]) +
+        Math.pow(percRatio, 2.0) * 0.85;
 
-      // 4: Other (Pads, piano, synths, room ambience, non-vocal/guitar harmonics)
-      const wOther =
-        (harmRatio * (0.22 + 0.45 * sidePresence) * (1 - 0.55 * bassBand[k]) +
-          0.14 * (1 - vocalBand[k]) * (1 - bassBand[k]) +
-          0.18 * cymbalBand[k] * harmRatio) +
-        1e-6;
+      // 4: Other (Pads, piano, synths, ambient stereo harmonics)
+      const rawOther =
+        harmRatio * (0.15 + 0.6 * sidePresence) * (1 - 0.7 * bassBand[k]) * (1 - 0.35 * centerCoherence) +
+        0.09 * (1 - vocalBand[k]) * (1 - bassBand[k]) +
+        0.14 * cymbalBand[k] * harmRatio;
 
-      // Normalize into exact energy-conserving Wiener masks (sum == 1.0!)
+      // Power-sharpened energy-conserving Wiener masks (sum == 1.0!)
+      const pExp = 1.65;
+      const wVocals = Math.pow(rawVocals + 1e-6, pExp);
+      const wGuitar = Math.pow(rawGuitar + 1e-6, pExp);
+      const wBass = Math.pow(rawBass + 1e-6, pExp);
+      const wDrums = Math.pow(rawDrums + 1e-6, pExp);
+      const wOther = Math.pow(rawOther + 1e-6, pExp);
+
       const invSum = 1 / (wVocals + wGuitar + wBass + wDrums + wOther);
       const masks = [
         wVocals * invSum,
@@ -341,14 +347,22 @@ export async function separateWithLocalDSP(audioData, analysis, options = {}) {
   }
 
   onProgress?.({
+    phase: 'post',
+    percent: 96,
+    message: 'ゼロ位相帯域整理 & STFTクロスブリード抑制を適用中...',
+  });
+  await yieldToUI();
+  await applyPostRefinement(stems, [audioData.left, audioData.right], analysis.plan, onProgress);
+
+  onProgress?.({
     phase: 'done',
     percent: 100,
-    message: '高速DSP 5パート分離が完了しました',
+    message: '高速ローカルDSP 5パート分離が完了しました',
   });
 
   return {
     stems,
-    backend: 'Pre-Analysis Adaptive DSP (HPSS + Stereo Wiener)',
+    backend: 'Pre-Analysis Adaptive DSP (HPSS + Power-Wiener)',
     elapsedSec: Number(((performance.now() - t0) / 1000).toFixed(2)),
   };
 }

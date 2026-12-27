@@ -1,21 +1,28 @@
 /**
  * Stem Atelier — Main Application Controller
- * Coordinates audio ingestion, acoustic pre-analysis, HT-Demucs 6s AI / Local DSP separation,
- * synchronized multi-stem checkbox playback, waveform scrubbing, and combined 1-file export.
+ * Coordinates audio ingestion, acoustic pre-analysis, BS-RoFormer-SW 6s / Dual-AI Ensemble /
+ * HT-Demucs 6s / Local DSP separation, synchronized multi-stem checkbox playback,
+ * waveform scrubbing, and combined 1-file WAV export.
  */
 
 import {
   decodeAndResampleTo44100,
   generateDemoTrack,
+  computeSeparationDiagnostics,
   TARGET_SAMPLE_RATE,
 } from './dsp-utils.js';
 import { analyzeAudio, buildOptimizationPlan } from './audio-analyzer.js';
 import {
   separateWithDemucsAI,
   detectWebGPU,
-  isModelCached,
+  getCachedModelsInfo,
   clearModelCache,
 } from './separator-ai.js';
+import {
+  separateWithBSRoFormer,
+  separateWithDualEnsemble,
+  releaseRoformerSession,
+} from './separator-roformer.js';
 import { separateWithLocalDSP } from './separator-dsp.js';
 import { MultiStemMixer, STEM_KEYS, STEM_META } from './mixer-engine.js';
 import { exportSelectedStemsToFile } from './exporter.js';
@@ -28,10 +35,11 @@ import {
 // Application State
 const mixer = new MultiStemMixer();
 let currentFileName = '';
-let currentAudioData = null; // { left, right, sampleRate, originalSampleRate, originalChannels }
+let currentAudioData = null;
 let currentAnalysis = null;
-let stemPeaks = {}; // key -> Float32Array
-let stemCanvases = {}; // key -> HTMLCanvasElement
+let currentDiagnostics = null;
+let stemPeaks = {};
+let stemCanvases = {};
 let isSeparating = false;
 let currentAbortController = null;
 let rafId = null;
@@ -106,6 +114,17 @@ const els = {
   toast: $('toast'),
 };
 
+const ENGINE_NOTES = {
+  'bs-roformer':
+    'BS-RoFormer-SW 6s（Band-Split RoPE Transformer）はボーカル・ギター・ベース・ドラム・その他を高解像度に分離する最新鋭モデルです（初回のみ約336MBをブラウザキャッシュ保存・2回目以降は即起動）。',
+  ensemble:
+    'デュアルAIアンサンブルは BS-RoFormer-SW 6s と HT-Demucs 6s の2つの異なる深層学習モデルを両方実行し、複素STFT位相整合融合することで単体モデルを超える最高クラスの分離精度を実現します（処理時間は約2倍）。',
+  htdemucs:
+    'HT-Demucs 6s AIは軽量・高速な6ステムモデルです（WebGPU約285MB / WASM約136MBを初回のみキャッシュ保存）。BS-RoFormer-SWより高速ですが、ギターやボーカルの緻密さはBS-RoFormer-SWが優位です。',
+  dsp:
+    '高速ローカルDSPモードはAIモデルを使わずSTFT-HPSSとステレオ定位フィルタで数秒処理します（オフライン簡易プレビュー用・高精度分離には BS-RoFormer-SW 6s をお選びください）。',
+};
+
 let toastTimer = null;
 function showToast(msg, duration = 4200) {
   els.toast.textContent = msg;
@@ -132,9 +151,12 @@ async function refreshHardwareAndCacheBadges() {
     els.hwBadge.textContent = 'WASM SIMD 推論対応';
   }
 
-  const cached = await isModelCached();
-  if (cached) {
-    els.cacheBadge.textContent = 'AIモデル キャッシュ済';
+  const info = await getCachedModelsInfo();
+  if (info.count > 0) {
+    const names = [];
+    if (info.hasRoformer) names.push('BS-RoFormer');
+    if (info.hasDemucs) names.push('HT-Demucs');
+    els.cacheBadge.textContent = `キャッシュ済: ${names.join(' + ') || 'AIモデル'}`;
     els.cacheBadge.classList.remove('status-tag--muted');
     els.cacheBadge.classList.add('status-tag--ok');
     els.btnClearCache.classList.remove('hidden');
@@ -175,7 +197,6 @@ function runPreAnalysisAndRender() {
   const preset = els.precisionSelect.value;
   currentAnalysis = analyzeAudio(currentAudioData, preset);
 
-  // Metrics strip
   els.mLufs.textContent = `${currentAnalysis.integratedLUFS.toFixed(1)} LUFS`;
   els.mPeak.textContent = `${currentAnalysis.truePeakDb.toFixed(1)} dBTP`;
   els.mCrest.textContent = `${currentAnalysis.crestFactorDb.toFixed(1)} dB`;
@@ -191,7 +212,6 @@ function runPreAnalysisAndRender() {
       : '全区間アクティブ信号';
   els.mSilence.textContent = silInfo;
 
-  // 5-band frequency bars
   const { bands } = currentAnalysis;
   const setBand = (fillEl, valEl, pct) => {
     fillEl.style.width = `${Math.max(2, Math.min(100, pct))}%`;
@@ -208,7 +228,19 @@ function runPreAnalysisAndRender() {
 
 function renderOptimizationPlan(plan) {
   els.planStepsList.innerHTML = '';
-  for (const step of plan.steps) {
+  const engine = els.engineSelect.value;
+  const steps = [...plan.steps];
+
+  if (engine === 'ensemble') {
+    steps.push({
+      tag: 'デュアル融合',
+      title: 'BS-RoFormer-SW × HT-Demucs 6s 複素STFT位相整合アンサンブル',
+      detail: 'ボーカル・ギター・その他はBS-RoFormer-SW主導、ドラム・ベースは時間領域アタックに強いHT-Demucsと位相整合融合',
+      active: true,
+    });
+  }
+
+  for (const step of steps) {
     const li = document.createElement('li');
     li.className = 'plan-item';
 
@@ -230,9 +262,6 @@ function renderOptimizationPlan(plan) {
   }
 }
 
-/**
- * Handle user uploaded audio file.
- */
 async function handleFileSelect(file) {
   if (!file) return;
   try {
@@ -246,9 +275,6 @@ async function handleFileSelect(file) {
   }
 }
 
-/**
- * Load built-in 14-second 5-instrument demo audio track.
- */
 async function handleLoadDemo() {
   try {
     const ctx = mixer.ensureContext();
@@ -261,9 +287,6 @@ async function handleLoadDemo() {
   }
 }
 
-/**
- * Execute 5-stem separation (AI or Local DSP) using pre-analysis plan.
- */
 async function handleSeparate() {
   if (!currentAudioData || !currentAnalysis || isSeparating) return;
 
@@ -289,7 +312,21 @@ async function handleSeparate() {
 
   try {
     let result;
-    if (engine === 'ai') {
+    if (engine === 'bs-roformer') {
+      result = await separateWithBSRoFormer(currentAudioData, currentAnalysis, {
+        preferWebGPU: true,
+        onProgress,
+        signal: currentAbortController.signal,
+      });
+      await refreshHardwareAndCacheBadges();
+    } else if (engine === 'ensemble') {
+      result = await separateWithDualEnsemble(currentAudioData, currentAnalysis, {
+        preferWebGPU: true,
+        onProgress,
+        signal: currentAbortController.signal,
+      });
+      await refreshHardwareAndCacheBadges();
+    } else if (engine === 'htdemucs') {
       result = await separateWithDemucsAI(currentAudioData, currentAnalysis, {
         preferWebGPU: true,
         onProgress,
@@ -303,11 +340,14 @@ async function handleSeparate() {
       });
     }
 
-    // Load separated 5 stems into synchronized multi-stem mixer
-    mixer.loadStems(result.stems, [currentAudioData.left, currentAudioData.right]);
-    els.separationMeta.textContent = `${result.backend} · ${result.elapsedSec}秒で完了`;
+    currentDiagnostics = computeSeparationDiagnostics(result.stems, [
+      currentAudioData.left,
+      currentAudioData.right,
+    ]);
 
-    // Precompute stem waveform envelopes
+    mixer.loadStems(result.stems, [currentAudioData.left, currentAudioData.right]);
+    els.separationMeta.textContent = `${result.backend} · 独立度 ${currentDiagnostics.isolationScore}% · ${result.elapsedSec}秒`;
+
     stemPeaks = {};
     for (const key of STEM_KEYS) {
       stemPeaks[key] = computeWaveformPeaks(result.stems[key][0], result.stems[key][1], 360);
@@ -320,13 +360,12 @@ async function handleSeparate() {
     els.exportFeedback.classList.add('hidden');
     els.sectionMixer.classList.remove('hidden');
 
-    // Render waveforms once visible in DOM
     requestAnimationFrame(() => {
       redrawAllWaveforms();
       renderMasterMeter(els.masterMeter, { bins: null });
     });
     els.sectionMixer.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    showToast('5パートへの分離が完了しました。チェックボックスで聴きたいパートを選べます。');
+    showToast(`5パート分離が完了しました（分離独立度 ${currentDiagnostics.isolationScore}%）。`);
   } catch (err) {
     if (err?.name === 'AbortError') {
       els.progressMessage.textContent = '分離処理を中止しました。';
@@ -334,7 +373,10 @@ async function handleSeparate() {
     } else {
       console.error('Separation error:', err);
       els.progressMessage.textContent = `エラー: ${err.message || err}`;
-      showToast('AIモデルの読み込みまたは推論に失敗しました。ネットワーク状況を確認するか「高速ローカルDSP」をお試しください。', 6000);
+      showToast(
+        'AIモデルの読み込みまたは推論に失敗しました。メモリ不足や回線状況の場合は「HT-Demucs 6s AI（軽量）」または「高速ローカルDSP」をお試しください。',
+        6500
+      );
     }
   } finally {
     isSeparating = false;
@@ -346,15 +388,15 @@ async function handleSeparate() {
   }
 }
 
-/**
- * Build the 5 stem rows with checkboxes, Solo buttons, volume trim, and interactive waveforms.
- */
 function buildStemRackUI() {
   els.stemsRack.innerHTML = '';
   stemCanvases = {};
 
   STEM_KEYS.forEach((key, idx) => {
     const meta = STEM_META[key];
+    const sharePct = currentDiagnostics?.shares?.[key];
+    const shareText = typeof sharePct === 'number' ? ` · ${sharePct}%` : '';
+
     const row = document.createElement('div');
     row.className = 'stem-row';
     row.id = `stem-row-${key}`;
@@ -368,7 +410,7 @@ function buildStemRackUI() {
             <div class="stem-name-line">
               <span class="stem-dot" aria-hidden="true"></span>
               <span class="stem-title">${meta.label}</span>
-              <span class="stem-en">${meta.en} · ${idx + 1}</span>
+              <span class="stem-en">${meta.en} · ${idx + 1}${shareText}</span>
             </div>
             <p class="stem-desc">${meta.desc}</p>
           </div>
@@ -388,7 +430,6 @@ function buildStemRackUI() {
     const canvas = row.querySelector(`#wave-${key}`);
     stemCanvases[key] = canvas;
 
-    // Checkbox toggle (live real-time mute/unmute during playback)
     const chk = row.querySelector(`#chk-${key}`);
     chk.addEventListener('change', () => {
       mixer.setStemChecked(key, chk.checked);
@@ -397,7 +438,6 @@ function buildStemRackUI() {
       redrawAllWaveforms();
     });
 
-    // Solo button: toggles exclusively this stem vs all stems
     const soloBtn = row.querySelector(`#solo-${key}`);
     soloBtn.addEventListener('click', () => {
       const selected = mixer.getSelectedKeys();
@@ -410,7 +450,6 @@ function buildStemRackUI() {
       redrawAllWaveforms();
     });
 
-    // Per-stem gain trim slider
     const slider = row.querySelector(`#gain-${key}`);
     const gainVal = row.querySelector(`#gain-val-${key}`);
     slider.addEventListener('input', () => {
@@ -419,7 +458,6 @@ function buildStemRackUI() {
       mixer.setStemGain(key, pct / 100);
     });
 
-    // Waveform scrubbing
     const wrap = row.querySelector('.stem-waveform-wrap');
     const seekFromEvent = (e) => {
       if (!mixer.hasStems()) return;
@@ -599,7 +637,6 @@ function init() {
     renderMasterMeter(els.masterMeter, { bins: null });
   };
 
-  // Dropzone & File Input
   els.dropzone.addEventListener('click', () => els.fileInput.click());
   els.dropzone.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' || e.key === ' ') {
@@ -629,14 +666,13 @@ function init() {
 
   els.btnLoadDemo.addEventListener('click', handleLoadDemo);
 
-  // Cache clear
   els.btnClearCache.addEventListener('click', async () => {
+    await releaseRoformerSession();
     await clearModelCache();
     await refreshHardwareAndCacheBadges();
     showToast('キャッシュ済みのAIモデルを削除しました。');
   });
 
-  // Precision change dynamically re-plans optimization strategy
   els.precisionSelect.addEventListener('change', () => {
     if (!currentAnalysis) return;
     currentAnalysis.plan = buildOptimizationPlan({
@@ -651,12 +687,10 @@ function init() {
   });
 
   els.engineSelect.addEventListener('change', () => {
-    if (els.engineSelect.value === 'ai') {
-      els.engineNote.textContent =
-        'HT-Demucs 6s AIは初回のみモデルデータ（WebGPU約285MB / WASM約136MB）をブラウザにキャッシュ保存し、2回目以降は高速起動します。';
-    } else {
-      els.engineNote.textContent =
-        '高速ローカルDSPモードはモデルダウンロード不要で数秒で5パート分離できます（オフライン・簡易試聴・低スペック端末向け）。';
+    const eng = els.engineSelect.value;
+    els.engineNote.textContent = ENGINE_NOTES[eng] || '';
+    if (currentAnalysis) {
+      renderOptimizationPlan(currentAnalysis.plan);
     }
   });
 
@@ -665,7 +699,6 @@ function init() {
     currentAbortController?.abort();
   });
 
-  // Transport controls
   els.btnPlay.addEventListener('click', togglePlayPause);
   els.btnStop.addEventListener('click', () => {
     mixer.stop();
@@ -688,20 +721,16 @@ function init() {
     redrawAllWaveforms();
   });
 
-  // Presets
   document.querySelectorAll('.chip-btn[data-preset]').forEach((btn) => {
     btn.addEventListener('click', () => applyPreset(btn.dataset.preset));
   });
 
-  // Export
   els.btnExport.addEventListener('click', handleExport);
 
-  // Resize redraw
   window.addEventListener('resize', () => {
     if (mixer.hasStems()) redrawAllWaveforms();
   });
 
-  // Keyboard shortcuts
   window.addEventListener('keydown', (e) => {
     if (!mixer.hasStems()) return;
     const tag = e.target?.tagName;
