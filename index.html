@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Stem Atelier — 高精度5パート音源分離スタジオ</title>
+  <meta name="description" content="アップロードした音源を事前音響解析で最適化し、ボーカル・ギター・ベース・ドラム・その他へ高精度分離。チェックボックスで選択したパートの同期再生と1ファイル書き出しがブラウザ完結で行えます。" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2318181B'/%3E%3Crect x='5' y='13' width='3.2' height='13' rx='1.5' fill='%23D94F30'/%3E%3Crect x='10' y='8' width='3.2' height='18' rx='1.5' fill='%23C97B16'/%3E%3Crect x='15' y='15' width='3.2' height='11' rx='1.5' fill='%23235789'/%3E%3Crect x='20' y='6' width='3.2' height='20' rx='1.5' fill='%231F7A63'/%3E%3Crect x='25' y='11' width='3.2' height='15' rx='1.5' fill='%23B8BCCB'/%3E%3C/svg%3E" />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+JP:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Studio Header -->
+    <header class="studio-header">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <span></span><span></span><span></span><span></span><span></span>
+        </div>
+        <div>
+          <h1 class="brand-title">Stem Atelier</h1>
+          <p class="brand-sub">事前音響解析ベース 5パート音源分離スタジオ</p>
+        </div>
+      </div>
+      <div class="header-status">
+        <span id="hw-badge" class="status-tag">ハードウェア確認中...</span>
+        <span id="cache-badge" class="status-tag status-tag--muted">モデル未キャッシュ</span>
+        <button id="btn-clear-cache" class="text-btn hidden" type="button" title="キャッシュ済みのAIモデルを削除">キャッシュ削除</button>
+      </div>
+    </header>
+
+    <main class="studio-main">
+      <!-- STEP 1: Audio Upload Bay -->
+      <section class="panel" id="section-upload" aria-labelledby="heading-upload">
+        <div class="panel-head">
+          <div class="step-label">
+            <span class="step-index">01</span>
+            <h2 id="heading-upload">音源ファイルを読み込む</h2>
+          </div>
+          <span class="panel-hint">ブラウザ内完結処理・サーバー送信なし</span>
+        </div>
+
+        <div id="dropzone" class="dropzone" role="button" tabindex="0" aria-label="音声ファイルをドロップまたはクリックして選択">
+          <input id="file-input" type="file" accept="audio/*,.mp3,.wav,.flac,.m4a,.ogg,.aac,.webm" class="sr-only" />
+          <div class="dropzone-content">
+            <svg class="dropzone-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+              <path d="M12 16V4m0 0-4 4m4-4 4 4" stroke-linecap="round" stroke-linejoin="round" />
+              <path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <p class="dropzone-primary">ここに音声ファイルをドロップ、またはクリックして選択</p>
+            <p class="dropzone-secondary">対応形式: MP3 / WAV / FLAC / M4A / OGG / AAC（自動44.1kHzステレオ校正）</p>
+          </div>
+        </div>
+
+        <div class="upload-footer">
+          <div id="file-summary" class="file-summary hidden">
+            <span class="file-name" id="loaded-file-name">—</span>
+            <span class="file-meta mono" id="loaded-file-meta">—</span>
+          </div>
+          <div class="upload-actions">
+            <button id="btn-load-demo" class="btn btn--secondary" type="button">
+              サンプル音源で試す（14秒・5楽器デモ）
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- STEP 2: Pre-Analysis Report & Separation Control -->
+      <section class="panel hidden" id="section-analysis" aria-labelledby="heading-analysis">
+        <div class="panel-head">
+          <div class="step-label">
+            <span class="step-index">02</span>
+            <h2 id="heading-analysis">事前音響解析 &amp; 精度最適化プラン</h2>
+          </div>
+          <span id="analysis-status" class="panel-hint mono">解析完了</span>
+        </div>
+
+        <!-- Acoustic Telemetry Grid -->
+        <div class="metrics-strip" id="metrics-strip">
+          <div class="metric-cell">
+            <span class="metric-label">統合ラウドネス</span>
+            <strong class="metric-value mono" id="m-lufs">—</strong>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">トゥルーピーク</span>
+            <strong class="metric-value mono" id="m-peak">—</strong>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">クレストファクタ</span>
+            <strong class="metric-value mono" id="m-crest">—</strong>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">ステレオ幅 / 相関</span>
+            <strong class="metric-value mono" id="m-stereo">—</strong>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">推定テンポ</span>
+            <strong class="metric-value mono" id="m-bpm">—</strong>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">スペクトル重心</span>
+            <strong class="metric-value mono" id="m-centroid">—</strong>
+          </div>
+        </div>
+
+        <!-- 5-Band Spectrum Profile & Auto-Tuned Plan -->
+        <div class="analysis-grid">
+          <div class="sub-box">
+            <div class="sub-box-head">
+              <h3>帯域エネルギー分布</h3>
+              <span class="mono sub-note" id="m-hpr">倍音/打撃比 —</span>
+            </div>
+            <div class="band-bars" id="band-bars">
+              <div class="band-row">
+                <span class="band-name">Sub <small class="mono">20–80Hz</small></span>
+                <div class="band-track"><div class="band-fill" id="band-sub" style="width:0%"></div></div>
+                <span class="band-pct mono" id="band-sub-val">0%</span>
+              </div>
+              <div class="band-row">
+                <span class="band-name">Bass <small class="mono">80–250Hz</small></span>
+                <div class="band-track"><div class="band-fill" id="band-bass" style="width:0%"></div></div>
+                <span class="band-pct mono" id="band-bass-val">0%</span>
+              </div>
+              <div class="band-row">
+                <span class="band-name">Low-Mid <small class="mono">250–1.2kHz</small></span>
+                <div class="band-track"><div class="band-fill" id="band-lowmid" style="width:0%"></div></div>
+                <span class="band-pct mono" id="band-lowmid-val">0%</span>
+              </div>
+              <div class="band-row">
+                <span class="band-name">Presence <small class="mono">1.2–4.5kHz</small></span>
+                <div class="band-track"><div class="band-fill" id="band-presence" style="width:0%"></div></div>
+                <span class="band-pct mono" id="band-presence-val">0%</span>
+              </div>
+              <div class="band-row">
+                <span class="band-name">Air <small class="mono">4.5–18kHz</small></span>
+                <div class="band-track"><div class="band-fill" id="band-air" style="width:0%"></div></div>
+                <span class="band-pct mono" id="band-air-val">0%</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="sub-box">
+            <div class="sub-box-head">
+              <h3>自動適用される高精度化処理</h3>
+              <span class="mono sub-note" id="m-silence">無音境界検出済</span>
+            </div>
+            <ul class="plan-list" id="plan-steps-list"></ul>
+          </div>
+        </div>
+
+        <!-- Separation Engine & Precision Controls -->
+        <div class="control-bar">
+          <div class="control-group">
+            <label for="engine-select" class="control-label">分離エンジン</label>
+            <select id="engine-select" class="select-input">
+              <option value="ai" selected>HT-Demucs 6s AI（極限精度・WebGPU/WASM）</option>
+              <option value="dsp">高速ローカルDSP（HPSS + 適応ウィーナー・即時）</option>
+            </select>
+          </div>
+
+          <div class="control-group">
+            <label for="precision-select" class="control-label">事前解析・推論精度</label>
+            <select id="precision-select" class="select-input">
+              <option value="balanced">標準（高速）</option>
+              <option value="high" selected>高精度（推奨・適応オーバーラップ）</option>
+              <option value="extreme">極限（Shift-TTA 3パス + 50%重複）</option>
+            </select>
+          </div>
+
+          <div class="control-cta">
+            <button id="btn-separate" class="btn btn--primary" type="button">
+              5パート分離を開始
+            </button>
+            <button id="btn-cancel" class="btn btn--danger hidden" type="button">
+              中止
+            </button>
+          </div>
+        </div>
+
+        <p id="engine-note" class="engine-note">
+          HT-Demucs 6s AIは初回のみモデルデータ（WebGPU約285MB / WASM約136MB）をブラウザにキャッシュ保存し、2回目以降はオフラインでも高速起動します。すぐに動作確認したい場合は「高速ローカルDSP」も選択できます。
+        </p>
+
+        <!-- Progress Bay -->
+        <div id="progress-bay" class="progress-bay hidden" aria-live="polite">
+          <div class="progress-head">
+            <span id="progress-message">準備中...</span>
+            <span id="progress-percent" class="mono">0%</span>
+          </div>
+          <div class="progress-track">
+            <div id="progress-fill" class="progress-fill" style="width: 0%"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- STEP 3: 5-Stem Checkbox Mixer & 1-File Exporter -->
+      <section class="panel hidden" id="section-mixer" aria-labelledby="heading-mixer">
+        <div class="panel-head">
+          <div class="step-label">
+            <span class="step-index">03</span>
+            <h2 id="heading-mixer">5パート選択ミキサー &amp; 1ファイル書き出し</h2>
+          </div>
+          <span id="separation-meta" class="panel-hint mono">—</span>
+        </div>
+
+        <!-- Unified Transport Bar -->
+        <div class="transport-bar">
+          <div class="transport-controls">
+            <button id="btn-play" class="btn btn--primary btn--icon" type="button" aria-label="選択したパートを再生または一時停止">
+              <svg id="icon-play" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.14v13.72a1 1 0 0 0 1.53.85l10.86-6.86a1 1 0 0 0 0-1.7L9.53 4.29A1 1 0 0 0 8 5.14z"/></svg>
+              <svg id="icon-pause" class="hidden" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4.5" height="16" rx="1"/><rect x="13.5" y="4" width="4.5" height="16" rx="1"/></svg>
+              <span id="btn-play-label">選択パートを再生</span>
+            </button>
+            <button id="btn-stop" class="btn btn--secondary" type="button" title="停止して先頭へ">停止</button>
+            <button id="btn-loop" class="btn btn--toggle" type="button" aria-pressed="false" title="ループ再生">ループ</button>
+            <button id="btn-compare" class="btn btn--toggle" type="button" aria-pressed="false" title="原音と聴き比べる (Mキー)">原音比較 (A/B)</button>
+          </div>
+
+          <div class="transport-readout">
+            <span class="time-display mono">
+              <span id="time-current">00:00.0</span>
+              <span class="time-sep">/</span>
+              <span id="time-total">00:00.0</span>
+            </span>
+            <canvas id="master-meter" class="master-meter" width="168" height="30" aria-label="マスター出力レベルメーター"></canvas>
+          </div>
+        </div>
+
+        <!-- Quick Selection Presets -->
+        <div class="preset-bar" role="group" aria-label="パート選択プリセット">
+          <span class="preset-label">クイック選択:</span>
+          <button class="chip-btn" type="button" data-preset="all">全パート</button>
+          <button class="chip-btn" type="button" data-preset="karaoke">ボーカル抜き（カラオケ）</button>
+          <button class="chip-btn" type="button" data-preset="no-guitar">ギター抜き（練習用）</button>
+          <button class="chip-btn" type="button" data-preset="no-bass">ベース抜き</button>
+          <button class="chip-btn" type="button" data-preset="rhythm">リズム隊のみ（ベース+ドラム）</button>
+          <button class="chip-btn" type="button" data-preset="vocals-only">ボーカルのみ</button>
+          <button class="chip-btn" type="button" data-preset="none">全解除</button>
+        </div>
+
+        <!-- 5 Separated Stem Tracks -->
+        <div class="stems-rack" id="stems-rack">
+          <!-- Rendered dynamically for vocals, guitar, bass, drums, other -->
+        </div>
+
+        <!-- Combined 1-File Export Panel -->
+        <div class="export-bay">
+          <div class="export-summary">
+            <div class="export-title-row">
+              <h3>チェックボックス選択パートの1ファイル書き出し</h3>
+              <span id="export-selected-count" class="mono export-count">5 / 5 パート選択中</span>
+            </div>
+            <div id="export-selected-tags" class="selected-tags"></div>
+          </div>
+
+          <div class="export-controls">
+            <div class="export-options">
+              <label class="inline-option">
+                <span>音質</span>
+                <select id="export-bitdepth" class="select-input select-input--compact">
+                  <option value="24" selected>WAV 24-bit（スタジオ高音質）</option>
+                  <option value="16">WAV 16-bit（標準・軽量）</option>
+                </select>
+              </label>
+              <label class="inline-checkbox">
+                <input id="export-normalize" type="checkbox" />
+                <span>ピーク正規化 (-0.3 dBFS)</span>
+              </label>
+            </div>
+
+            <button id="btn-export" class="btn btn--primary btn--export" type="button">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                <path d="M12 4v11m0 0-4-4m4 4 4-4" stroke-linecap="round" stroke-linejoin="round" />
+                <path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              <span>選択したパートを1ファイルでダウンロード</span>
+            </button>
+          </div>
+          <p id="export-feedback" class="export-feedback hidden" role="status"></p>
+        </div>
+      </section>
+    </main>
+
+    <footer class="studio-footer">
+      <p>
+        <strong>Stem Atelier</strong> — Pre-Analysis Guided 5-Stem Source Separation.
+        AI Model: <a href="https://github.com/facebookresearch/demucs" target="_blank" rel="noopener">HT-Demucs 6s</a> (MIT License) via ONNX Runtime Web.
+        キーボード操作: <kbd>Space</kbd> 再生/停止・<kbd>1</kbd>–<kbd>5</kbd> パート切替・<kbd>M</kbd> 原音比較
+      </p>
+    </footer>
+  </div>
+
+  <!-- Global Error Toast -->
+  <div id="toast" class="toast hidden" role="alert"></div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
